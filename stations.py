@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 import math
+import re
 import sys
 from threading import Lock
 from urllib.parse import urlencode
@@ -16,6 +17,9 @@ from station_synop import collect_bulletins, coverage, preference
 
 CACHE = "https://wis2globalcache.s3.us-east-1.amazonaws.com/"
 PREFIX = "data/za-weathersa/data/core/weather/surface-based-observations/synop/WIGOS_"
+# WIS2 can publish a correction as e.g. 20261216T060000-1797406075.0.bufr4.
+# Only the first timestamp describes when the observation was taken.
+REPORT_NAME = re.compile(r"([0-9]{8}T[0-9]{6})(?:-[0-9]+(?:\.[0-9]+)?)?\.bufr4")
 # Some ecCodes builds initialize BUFR grammar tables using a non-reentrant lexer.
 DECODE_LOCK = Lock()
 # Only named town-area and weather proxies with an explicit physical connection.
@@ -32,7 +36,8 @@ STATIONS = {
 def latest_reports(station, now):
     prefix = f"{PREFIX}{station}_"
     params = {"list-type": "2", "prefix": prefix}
-    reports = []
+    reports = {}
+    invalid = 0
     while True:
         data, _ = fetch(CACHE + "?" + urlencode(params), limit=2_000_000)
         root = ET.fromstring(data)
@@ -40,12 +45,33 @@ def latest_reports(station, now):
             key = row.findtext("{*}Key", "")
             if not key.startswith(prefix) or not key.endswith(".bufr4"):
                 continue
-            time = datetime.strptime(key[len(prefix):-6], "%Y%m%dT%H%M%S").replace(tzinfo=UTC)
-            if now - timedelta(hours=30) <= time <= now:
-                reports.append((time, key, row.findtext("{*}ETag"), row.findtext("{*}LastModified")))
+            match = REPORT_NAME.fullmatch(key[len(prefix):])
+            etag = row.findtext("{*}ETag")
+            modified = row.findtext("{*}LastModified", "")
+            if not match or not etag:
+                invalid += 1
+                continue
+            try:
+                time = datetime.strptime(match[1], "%Y%m%dT%H%M%S").replace(tzinfo=UTC)
+                published = datetime.fromisoformat(modified)
+                if published.tzinfo is None:
+                    raise ValueError("Missing publication time zone")
+            except ValueError:
+                invalid += 1
+                continue
+            if not now - timedelta(hours=30) <= time <= now:
+                continue
+            # Keep the newest publication for each hour, even across index pages.
+            # The original filename can sort after its correction.
+            if time not in reports or published > datetime.fromisoformat(reports[time][3]):
+                reports[time] = (time, key, etag, modified)
         next_page = root.findtext("{*}NextContinuationToken")
         if not next_page:
-            return sorted(reports, reverse=True)
+            if invalid:
+                if not reports:
+                    raise ValueError("Invalid WIS2 index entries and no usable recent report")
+                print(f"{station} WIS2 index: skipped {invalid} invalid entries", file=sys.stderr)
+            return sorted(reports.values(), reverse=True)
         params["continuation-token"] = next_page
 
 
