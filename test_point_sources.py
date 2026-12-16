@@ -18,6 +18,58 @@ NOW = datetime(2026, 11, 10, 19, tzinfo=UTC)
 
 
 class StationTests(unittest.TestCase):
+    def test_wis2_correction_keeps_observation_time_and_replaces_original_across_pages(self):
+        station = "0-20000-0-68712"
+        prefix = stations.PREFIX + station + "_20261216T"
+        correction = prefix + "060000-1797406075.0.bufr4"
+        original = prefix + "060000.bufr4"
+        following = prefix + "070000.bufr4"
+        first = f"""<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+            <Contents><Key>{correction}</Key><ETag>rev1</ETag><LastModified>2026-12-16T07:27:56.000Z</LastModified></Contents>
+            <NextContinuationToken>more</NextContinuationToken></ListBucketResult>"""
+        second = f"""<ListBucketResult>
+            <Contents><Key>{original}</Key><ETag>rev0</ETag><LastModified>2026-12-16T06:35:05.000Z</LastModified></Contents>
+            <Contents><Key>{following}</Key><ETag>next</ETag><LastModified>2026-12-16T07:20:08.000Z</LastModified></Contents>
+            </ListBucketResult>"""
+        now = datetime(2026, 12, 16, 8, tzinfo=UTC)
+        with patch.object(stations, "fetch", side_effect=[(first.encode(), {}), (second.encode(), {})]):
+            reports = stations.latest_reports(station, now)
+        self.assertEqual(reports, [
+            (now.replace(hour=7), following, "next", "2026-12-16T07:20:08.000Z"),
+            (now.replace(hour=6), correction, "rev1", "2026-12-16T07:27:56.000Z"),
+        ])
+
+    def test_bad_keys_do_not_hide_valid_reports_or_bypass_the_observation_window(self):
+        station = "0-20000-0-68712"
+        prefix = stations.PREFIX + station + "_"
+
+        def index(*names):
+            contents = "".join(f"<Contents><Key>{prefix}{name}.bufr4</Key><ETag>r</ETag>"
+                               "<LastModified>2026-11-10T18:30:00Z</LastModified></Contents>" for name in names)
+            return f"<ListBucketResult>{contents}</ListBucketResult>".encode(), {}
+
+        invalid = ("20261110T250000", "20261110T170000-other", "bad")
+        page = index(*invalid, "20261110T180000", "20261108T010000-123.0", "20261110T200000")
+        with patch.object(stations, "fetch", return_value=page), redirect_stderr(io.StringIO()):
+            reports = stations.latest_reports(station, NOW)
+        self.assertEqual([stamp(r[0]) for r in reports], ["2026-11-10T18:00:00Z"])
+        # A changed upstream format must not look like a quiet station.
+        with patch.object(stations, "fetch", return_value=index(*invalid)), self.assertRaises(ValueError):
+            stations.latest_reports(station, NOW)
+
+    def test_wis2_uses_publication_time_even_if_revisions_arrive_out_of_order(self):
+        station = "0-20000-0-68712"
+        prefix = stations.PREFIX + station + "_20261110T180000"
+        page = f"""<ListBucketResult>
+            <Contents><Key>{prefix}-1.bufr4</Key><ETag>a</ETag><LastModified>2026-11-10T18:31:00Z</LastModified></Contents>
+            <Contents><Key>{prefix}-2.bufr4</Key><ETag>b</ETag><LastModified>2026-11-10T18:45:00Z</LastModified></Contents>
+            <Contents><Key>{prefix}-3.bufr4</Key><ETag>c</ETag><LastModified>2026-11-10T18:40:00Z</LastModified></Contents>
+            <Contents><Key>{prefix}-4.bufr4</Key><ETag>d</ETag><LastModified>bad</LastModified></Contents>
+            </ListBucketResult>"""
+        with patch.object(stations, "fetch", return_value=(page.encode(), {})), redirect_stderr(io.StringIO()):
+            reports = stations.latest_reports(station, NOW)
+        self.assertEqual(reports, [(NOW.replace(hour=18), prefix + "-2.bufr4", "b", "2026-11-10T18:45:00Z")])
+
     def test_humidity_uses_measured_value_then_dewpoint(self):
         self.assertEqual(stations.humidity(80, None, None)[0], 80)
         self.assertEqual(stations.humidity(None, 287.15, 287.15)[0], 100)
